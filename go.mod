@@ -9,6 +9,7 @@ require (
 	github.com/google/gopacket v1.1.19
 	github.com/shadowsocks/go-shadowsocks2 v0.1.5
 	github.com/stretchr/testify v1.8.4
+	github.com/tarantool/go-gostcrypto v0.1.1-0.20260728125122-3791d459e0c3
 	github.com/things-go/go-socks5 v0.0.5
 	golang.org/x/crypto v0.41.0
 	golang.org/x/net v0.43.0

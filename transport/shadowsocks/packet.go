@@ -22,6 +22,9 @@ import (
 // ErrShortPacket indicates that the destination packet given to Unpack is too short.
 var ErrShortPacket = errors.New("short packet")
 
+// ErrEmptyKuznyechikMGMPacket is returned when packing an empty, unframed UDP payload with Kuznyechik-MGM.
+var ErrEmptyKuznyechikMGMPacket = errors.New("kuznyechik-mgm: empty unframed packet payload")
+
 // Assumes all ciphers have NonceSize() <= 12.
 var zeroNonce [12]byte
 
@@ -31,6 +34,9 @@ var zeroNonce [12]byte
 // function will panic.
 // It uses the given [SaltGenerator] to generate the salt.
 func PackSalt(dst, plaintext []byte, key *EncryptionKey, sg SaltGenerator) ([]byte, error) {
+	if key.cipher == kuznyechikMGMCipher && len(plaintext) == 0 {
+		return nil, ErrEmptyKuznyechikMGMPacket
+	}
 	saltSize := key.SaltSize()
 	if len(dst) < saltSize {
 		return nil, io.ErrShortBuffer

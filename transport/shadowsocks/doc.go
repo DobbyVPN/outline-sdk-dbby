@@ -43,7 +43,11 @@ happens on the client side, as is the case of VPN apps.
 
 # Security Considerations
 
-Shadowsocks uses strong authenticated encryption (AEAD), standardized by the IETF. For privacy and security, this package does not support the legacy and unsafe [stream ciphers].
+The AES-GCM and ChaCha20-Poly1305 profiles use IETF-standardized authenticated
+encryption (AEAD). This fork also supports the fork-specific
+[AEAD_KUZNYECHIK_MGM] profile. That profile is not IANA-registered and uses a
+table-driven Kuznyechik implementation with no constant-time claim. For privacy
+and security, this package does not support the legacy and unsafe [stream ciphers].
 
 Shadowsocks does not provide forward-secrecy. That can be accomplished by generating a new,
 completely random secret for every session, and delivering it to the client in a forward-secret way.
