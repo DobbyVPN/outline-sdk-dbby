@@ -22,7 +22,8 @@ root release therefore precedes the initial x release.
 
 ## Automatic stable updates
 
-The upstream workflow runs daily at 06:17 UTC and can be dispatched on main.
+The upstream workflow runs daily at 03:30 Europe/Berlin (including daylight
+saving changes) and can be dispatched on main.
 It selects published, non-draft, non-prerelease numeric stable tags independently
 for root and x; development heads and Dobby tags are excluded. If both advance, root goes first.
 An x release cannot import unreleased root files from the same upstream tree.
@@ -47,6 +48,15 @@ and reject force pushes/deletion. Tested updates fast-forward main directly;
 a separate human PR approval is not required for the authorized automatic flow.
 CI uses native CLI checks without Android emulators, VM lifecycle commands or
 GUI applications. Historical upstream CI remains in Git history.
+
+Maintenance branches under `maintenance/` run the same read-only verification
+before their tested commit can fast-forward protected main. Automated upstream
+candidates keep using the explicitly chained reusable validation workflow.
+
+SDK/x requires Go 1.26 and carries quic-go v0.66.0 with qpack v0.6.0. This
+includes the HTTP/3 trailer field-size fix; the fetch CLI regression exercises
+real local HTTP/3 requests and negotiated QUIC v1/v2. Application/server
+consumers must qualify their complete module graph before adopting the release.
 
 ## Local checks
 

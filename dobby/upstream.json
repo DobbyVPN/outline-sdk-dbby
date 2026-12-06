@@ -11,7 +11,7 @@
     "x": {
       "upstream_tag": "x/v0.3.0",
       "upstream_commit": "e6d811a663d4203e99fa75d1a6afa9228001c67d",
-      "release_tag": "x/v0.3.0-dbby.1",
+      "release_tag": "x/v0.3.0-dbby.2",
       "core_release": "v0.1.0-dbby.1"
     }
   }
