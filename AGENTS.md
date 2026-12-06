@@ -1,5 +1,23 @@
 # AGENTS.md
 
+## Dobby fork maintenance
+
+The Dobby fork is `DobbyVPN/outline-sdk-dbby`. Read `dobby/README.md` for the
+stable-tag updater and `dobby/upstream.json` for the independent module pins.
+Keep upstream vanity module paths. Preserve the GOST and HTTP/3 compatibility
+patches. Root must be released before x pins its exact fork version.
+
+Use native CLI development/testing. Do not install or launch GUI applications,
+Android emulators, QEMU or VM test guests. The retained native Linux/macOS/Windows
+CI matrix is the supported SDK check; historical emulator CI is not permission
+to restore it. Do not update application/server consumers or deploy services
+merely because an SDK release passes. Never force-push main or replace tags.
+
+Main requires `SDK verification`; candidate acceptance and source publication
+are explicitly chained in the updater, without a long-lived account token.
+Keep test jobs read-only and publishing restricted to canonical main. Run the
+maintenance-helper tests and cipher contract alongside the upstream checks.
+
 This file provides guidance to AI coding agents working with code in this repository.
 
 ## Module structure

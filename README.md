@@ -1,6 +1,10 @@
 # Outline SDK (Beta)
 
-[![Build Status](https://github.com/OutlineFoundation/outline-sdk/actions/workflows/test.yml/badge.svg)](https://github.com/OutlineFoundation/outline-sdk/actions/workflows/test.yml?query=branch%3Amain)
+This is the public Dobby fork, maintained from upstream **stable releases** with
+GOST Shadowsocks and retained HTTP/3 compatibility patches. See
+[Dobby modules, automatic updates and release policy](dobby/README.md).
+
+[![Build Status](https://github.com/DobbyVPN/outline-sdk-dbby/actions/workflows/test.yml/badge.svg)](https://github.com/DobbyVPN/outline-sdk-dbby/actions/workflows/test.yml?query=branch%3Amain)
 [![Go Report Card](https://goreportcard.com/badge/golang.getoutline.org/sdk)](https://goreportcard.com/report/golang.getoutline.org/sdk)
 [![Go Reference](https://pkg.go.dev/badge/golang.getoutline.org/sdk.svg)](https://pkg.go.dev/golang.getoutline.org/sdk)
 

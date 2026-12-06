@@ -38,6 +38,7 @@ func TestSizes(t *testing.T) {
 	assertCipher(t, AES256GCM, 32, 16)
 	assertCipher(t, AES192GCM, 24, 16)
 	assertCipher(t, AES128GCM, 16, 16)
+	assertCipher(t, AEAD_KUZNYECHIK_MGM, 32, 16)
 }
 
 func TestShadowsocksCipherNames(t *testing.T) {
@@ -56,6 +57,10 @@ func TestShadowsocksCipherNames(t *testing.T) {
 	key, err = NewEncryptionKey("aes-128-gcm", "")
 	require.NoError(t, err)
 	require.Equal(t, aes128GCMCipher, key.cipher)
+
+	key, err = NewEncryptionKey("kuznyechik-mgm", "")
+	require.NoError(t, err)
+	require.Equal(t, kuznyechikMGMCipher, key.cipher)
 }
 
 func TestUnsupportedCipher(t *testing.T) {

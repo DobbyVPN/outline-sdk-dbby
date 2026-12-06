@@ -1,0 +1,71 @@
+name: Stable upstream SDK updates
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-stable-upstream
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'DobbyVPN/outline-sdk-dbby' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      mode: ${{ steps.update.outputs.mode }}
+      module: ${{ steps.update.outputs.module }}
+      base: ${{ steps.update.outputs.base }}
+      revision: ${{ steps.update.outputs.revision }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Prepare one stable module update
+        id: update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 dobby/upstream.py prepare
+
+  validation:
+    needs: prepare
+    if: needs.prepare.outputs.mode != 'none'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      revision: ${{ needs.prepare.outputs.revision }}
+
+  publish:
+    needs: [prepare, validation]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.mode != 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      statuses: write
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Accept tested main update and publish immutable module tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.revision }}
+          BASE_SHA: ${{ needs.prepare.outputs.base }}
+          UPDATE_MODE: ${{ needs.prepare.outputs.mode }}
+          UPDATE_MODULE: ${{ needs.prepare.outputs.module }}
+          VALIDATION_RESULT: ${{ needs.validation.result }}
+        run: python3 dobby/upstream.py finish

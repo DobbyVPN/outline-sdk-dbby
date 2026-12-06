@@ -33,12 +33,14 @@ type cipherSpec struct {
 	tagSize     int
 }
 
-// List of supported AEAD ciphers, as specified at https://shadowsocks.org/guide/aead.html
+// Built-in AEAD cipher identifiers. AEAD_KUZNYECHIK_MGM is fork-specific and
+// is not an IANA-registered identifier.
 var (
 	CHACHA20IETFPOLY1305 = "AEAD_CHACHA20_POLY1305"
 	AES256GCM            = "AEAD_AES_256_GCM"
 	AES192GCM            = "AEAD_AES_192_GCM"
 	AES128GCM            = "AEAD_AES_128_GCM"
+	AEAD_KUZNYECHIK_MGM  = "AEAD_KUZNYECHIK_MGM"
 )
 
 var (
@@ -46,9 +48,10 @@ var (
 	aes256GCMCipher            = &cipherSpec{newAesGCM, 32, 32, 16}
 	aes192GCMCipher            = &cipherSpec{newAesGCM, 24, 24, 16}
 	aes128GCMCipher            = &cipherSpec{newAesGCM, 16, 16, 16}
+	kuznyechikMGMCipher        = &cipherSpec{newKuznyechikMGM, 32, 32, 16}
 )
 
-var supportedCiphers = [](string){CHACHA20IETFPOLY1305, AES256GCM, AES192GCM, AES128GCM}
+var supportedCiphers = [](string){CHACHA20IETFPOLY1305, AES256GCM, AES192GCM, AES128GCM, AEAD_KUZNYECHIK_MGM}
 
 // ErrUnsupportedCipher is returned by [CypherByName] when the named cipher is not supported.
 type ErrUnsupportedCipher struct {
@@ -64,8 +67,8 @@ func (err ErrUnsupportedCipher) Error() string {
 const maxTagSize = 16
 
 // CipherByName returns a [*Cipher] with the given name, or an error if the cipher is not supported.
-// The name must be the IETF name (as per https://www.iana.org/assignments/aead-parameters/aead-parameters.xhtml) or the
-// Shadowsocks alias from https://shadowsocks.org/guide/aead.html.
+// The name must be the IETF name (as per https://www.iana.org/assignments/aead-parameters/aead-parameters.xhtml), a
+// Shadowsocks alias from https://shadowsocks.org/guide/aead.html, or a fork-specific identifier.
 func cipherByName(name string) (*cipherSpec, error) {
 	switch strings.ToUpper(name) {
 	case "AEAD_CHACHA20_POLY1305", "CHACHA20-IETF-POLY1305":
@@ -76,6 +79,8 @@ func cipherByName(name string) (*cipherSpec, error) {
 		return aes192GCMCipher, nil
 	case "AEAD_AES_128_GCM", "AES-128-GCM":
 		return aes128GCMCipher, nil
+	case "AEAD_KUZNYECHIK_MGM", "KUZNYECHIK-MGM":
+		return kuznyechikMGMCipher, nil
 	default:
 		return nil, ErrUnsupportedCipher{name}
 	}
@@ -138,8 +143,8 @@ func simpleEVPBytesToKey(data []byte, keyLen int) ([]byte, error) {
 }
 
 // NewEncryptionKey creates a Cipher with a cipher name and a secret.
-// The cipher name must be the IETF name (as per https://www.iana.org/assignments/aead-parameters/aead-parameters.xhtml)
-// or the Shadowsocks alias from https://shadowsocks.org/guide/aead.html.
+// The cipher name must be the IETF name (as per https://www.iana.org/assignments/aead-parameters/aead-parameters.xhtml),
+// a Shadowsocks alias from https://shadowsocks.org/guide/aead.html, or a fork-specific identifier.
 func NewEncryptionKey(cipherName string, secretText string) (*EncryptionKey, error) {
 	var key EncryptionKey
 	var err error

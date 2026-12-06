@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "repository": "DobbyVPN/outline-sdk-dbby",
+  "upstream": "https://github.com/OutlineFoundation/outline-sdk.git",
+  "modules": {
+    "core": {
+      "upstream_tag": "v0.1.0",
+      "upstream_commit": "7d80dc7257aaff864bc208bbbfba1ba27c4003fd",
+      "release_tag": "v0.1.0-dbby.1"
+    },
+    "x": {
+      "upstream_tag": "x/v0.3.0",
+      "upstream_commit": "e6d811a663d4203e99fa75d1a6afa9228001c67d",
+      "release_tag": null,
+      "core_release": null
+    }
+  }
+}
