@@ -24,6 +24,9 @@ root release therefore precedes the initial x release.
 
 The upstream workflow runs daily at 03:30 Europe/Berlin (including daylight
 saving changes) and can be dispatched on main.
+Each check refreshes this workflow through GitHub's enable API so public-repo
+inactivity does not retire the schedule. This creates no dummy source commits
+or releases and uses only the repository-scoped Actions token.
 It selects published, non-draft, non-prerelease numeric stable tags independently
 for root and x; development heads and Dobby tags are excluded. If both advance, root goes first.
 An x release cannot import unreleased root files from the same upstream tree.

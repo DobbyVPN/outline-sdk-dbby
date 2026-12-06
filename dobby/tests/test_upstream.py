@@ -176,7 +176,8 @@ class PreparationTests(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(U, "LOCK", lock_path), patch.object(U, "git", side_effect=git), patch.object(U, "tag_exists", return_value=True), patch.object(U, "api", return_value={"id": 1}) as api, patch.object(U, "published_upstream_tags", return_value=["v0.1.0", "x/v0.3.0"]), patch.object(U, "outputs") as outputs:
                 U.prepare()
                 outputs.assert_called_once_with(mode="none", module="", base="a" * 40, revision="a" * 40)
-                self.assertTrue(all(call.args[0] == "GET" for call in api.call_args_list))
+                self.assertEqual(api.call_args_list[0].args, ("PUT", U.WORKFLOW + "/enable"))
+                self.assertTrue(all(call.args[0] == "GET" for call in api.call_args_list[1:]))
                 self.assertEqual(json.loads(lock_path.read_text()), lock)
 
 

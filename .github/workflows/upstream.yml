@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     outputs:
       mode: ${{ steps.update.outputs.mode }}
       module: ${{ steps.update.outputs.module }}

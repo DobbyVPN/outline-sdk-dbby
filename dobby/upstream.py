@@ -13,6 +13,7 @@ from pathlib import Path
 
 LOCK = Path("dobby/upstream.json")
 CONTEXT = "SDK verification"
+WORKFLOW = "/actions/workflows/upstream.yml"
 
 
 def git(*args, data=None, env=None):
@@ -113,6 +114,9 @@ def apply_module_update(module, old, new):
 def prepare():
     lock = json.loads(LOCK.read_text())
     guard(lock)
+    # Public scheduled workflows otherwise expire after 60 inactive days.
+    # Refresh the workflow through the API without dummy commits/releases.
+    api("PUT", WORKFLOW + "/enable")
     base = git("rev-parse", "HEAD")
     if git("status", "--porcelain"):
         raise RuntimeError("Update checkout is dirty")
@@ -210,7 +214,7 @@ def finish():
     print(f"Published {tag} from tested canonical main commit {sha}")
     if module == "core":
         # Token-created pushes do not trigger push workflows; explicitly run x.
-        api("POST", "/actions/workflows/upstream.yml/dispatches", {"ref": "main"})
+        api("POST", WORKFLOW + "/dispatches", {"ref": "main"})
 
 
 def verify_x():
