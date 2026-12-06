@@ -28,28 +28,55 @@ const (
 	typeHTTPS = dnsmessage.Type(mdns.TypeHTTPS)
 )
 
-// formatSVCB formats the RDATA of either an HTTPS or SVCB answer. The pinned
-// dnsmessage version exposes these records as UnknownResource.
-func formatSVCB(answer dnsmessage.Resource) (string, error) {
-	body, ok := answer.Body.(*dnsmessage.UnknownResource)
-	if !ok || body == nil || (answer.Header.Type != typeHTTPS && answer.Header.Type != typeSVCB) {
-		return "", errors.New("expected HTTPS or SVCB resource data")
+// unpackSVCB accepts both typed records from newer dnsmessage releases and
+// raw records supplied by older decoders or callers. Keep one presentation
+// decoder and validation path for both representations.
+func unpackSVCB(answer dnsmessage.Resource) (mdns.RR, error) {
+	if answer.Header.Type != typeHTTPS && answer.Header.Type != typeSVCB {
+		return nil, errors.New("expected HTTPS or SVCB resource data")
+	}
+	if _, raw := answer.Body.(*dnsmessage.UnknownResource); !raw {
+		switch body := answer.Body.(type) {
+		case *dnsmessage.HTTPSResource:
+			if body == nil || answer.Header.Type != typeHTTPS {
+				return nil, errors.New("expected HTTPS resource data")
+			}
+		case *dnsmessage.SVCBResource:
+			if body == nil || answer.Header.Type != typeSVCB {
+				return nil, errors.New("expected SVCB resource data")
+			}
+		default:
+			return nil, errors.New("expected HTTPS or SVCB resource data")
+		}
+		// Use the codecs to preserve DNS name escaping and parameter bytes.
+		// With no questions, the first answer follows the 12-byte DNS header.
+		message := dnsmessage.Message{Answers: []dnsmessage.Resource{answer}}
+		wire, err := message.Pack()
+		if err != nil {
+			return nil, fmt.Errorf("invalid HTTPS/SVCB data: %w", err)
+		}
+		rr, _, err := mdns.UnpackRR(wire, 12)
+		return rr, err
+	}
+	body := answer.Body.(*dnsmessage.UnknownResource)
+	if body == nil {
+		return nil, errors.New("expected HTTPS or SVCB resource data")
 	}
 	data := body.Data
 	if len(data) < 3 || len(data) > 65535 {
-		return "", errors.New("invalid HTTPS/SVCB data length")
+		return nil, errors.New("invalid HTTPS/SVCB data length")
 	}
 	// RFC 9460 section 2.2 forbids compression in TargetName. Check this before
 	// decoding standalone RDATA, where pointers into the original message would
 	// otherwise be interpreted relative to the wrong buffer.
 	for off := 2; ; {
 		if off >= len(data) {
-			return "", errors.New("unterminated HTTPS/SVCB target")
+			return nil, errors.New("unterminated HTTPS/SVCB target")
 		}
 		size := int(data[off])
 		off++
 		if size > 63 || off+size > len(data) || off+size-2 > 255 {
-			return "", errors.New("invalid or compressed HTTPS/SVCB target")
+			return nil, errors.New("invalid or compressed HTTPS/SVCB target")
 		}
 		if size == 0 {
 			break
@@ -65,7 +92,16 @@ func formatSVCB(answer dnsmessage.Resource) (string, error) {
 	}
 	rr, _, err := mdns.UnpackRRWithHeader(header, data, 0)
 	if err != nil {
-		return "", fmt.Errorf("invalid HTTPS/SVCB data: %w", err)
+		return nil, fmt.Errorf("invalid HTTPS/SVCB data: %w", err)
+	}
+	return rr, nil
+}
+
+// formatSVCB formats the RDATA of either an HTTPS or SVCB answer.
+func formatSVCB(answer dnsmessage.Resource) (string, error) {
+	rr, err := unpackSVCB(answer)
+	if err != nil {
+		return "", err
 	}
 	var record *mdns.SVCB
 	switch rr := rr.(type) {
