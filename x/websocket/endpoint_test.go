@@ -27,7 +27,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.getoutline.org/sdk/transport"
 	"github.com/stretchr/testify/require"
@@ -211,8 +213,6 @@ func Test_ConcurrentWritePacket(t *testing.T) {
 
 // Test_ConcurrentCloseWritePacket tests if gorillaConn can concurrently be closed while writing.
 func Test_ConcurrentCloseWritePacket(t *testing.T) {
-	t.Skip("TODO: figure out a good way to synchronize CloseWrite and Writes")
-
 	const numWrites = 100
 	var writesDone sync.WaitGroup
 	writesDone.Add(numWrites)
@@ -232,6 +232,81 @@ func Test_ConcurrentCloseWritePacket(t *testing.T) {
 	}
 	require.NoError(t, conn.Close())
 	writesDone.Wait()
+}
+
+// Test_CloseWriteDuringFailingWrite overlaps a Write that fails on the network,
+// as when the server is gone, with CloseWrite. Nothing else orders the two, so
+// the race detector reports any unsynchronized access to the write state.
+func Test_CloseWriteDuringFailingWrite(t *testing.T) {
+	conn, netConn := connectStream(t, func(svrConn transport.StreamConn) {
+		io.Copy(io.Discard, svrConn)
+	})
+	netConn.failWrites.Store(true)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("message"))
+		writeDone <- err
+	}()
+	require.NoError(t, conn.CloseWrite())
+	require.Error(t, <-writeDone)
+}
+
+// Test_CloseReadDuringFailingRead is the same as
+// Test_CloseWriteDuringFailingWrite for Read and CloseRead.
+func Test_CloseReadDuringFailingRead(t *testing.T) {
+	conn, netConn := connectStream(t, func(svrConn transport.StreamConn) {
+		io.Copy(io.Discard, svrConn)
+	})
+	netConn.failReads.Store(true)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 10))
+		readDone <- err
+	}()
+	require.NoError(t, conn.CloseRead())
+	require.Error(t, <-readDone)
+}
+
+// Test_CloseUnblocksBlockedWrite checks that CloseWrite and Close interrupt a
+// Write that is blocked because the server does not read.
+func Test_CloseUnblocksBlockedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		close func(transport.StreamConn) error
+	}{
+		{"CloseWrite", transport.StreamConn.CloseWrite},
+		{"Close", transport.StreamConn.Close},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopServer := make(chan struct{})
+			defer close(stopServer)
+			conn, _ := connectStream(t, func(transport.StreamConn) {
+				<-stopServer
+			})
+
+			writeDone := make(chan error, 1)
+			go func() {
+				// Much more than the socket buffers hold.
+				_, err := conn.Write(make([]byte, 64<<20))
+				writeDone <- err
+			}()
+			select {
+			case err := <-writeDone:
+				t.Fatalf("Write did not block: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			require.NoError(t, tc.close(conn))
+			select {
+			case err := <-writeDone:
+				require.ErrorIs(t, err, net.ErrClosed)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Write is still blocked 5s after %v", tc.name)
+			}
+		})
+	}
 }
 
 // Test_ConcurrentReadPacket tests if gorillaConn can concurrently receive packets.
@@ -278,8 +353,6 @@ func Test_ConcurrentReadPacket(t *testing.T) {
 
 // Test_ConcurrentCloseReadPacket tests if gorillaConn can concurrently be closed while reading.
 func Test_ConcurrentCloseReadPacket(t *testing.T) {
-	t.Skip("TODO: figure out a good way to synchronize CloseRead and Reads")
-
 	const numReads = 100
 	var readsDone sync.WaitGroup
 	readsDone.Add(numReads)
@@ -321,4 +394,59 @@ func setupAndConnectToTestUDPWebSocketServer(t *testing.T, server func(transport
 	require.NoError(t, err)
 
 	return
+}
+
+var errServerGone = errors.New("server is gone")
+
+// faultyConn is the client's network connection. Once failReads or failWrites
+// is set, its reads or writes fail at once, as when the server is gone.
+type faultyConn struct {
+	transport.StreamConn
+	failReads, failWrites atomic.Bool
+}
+
+func (c *faultyConn) Read(b []byte) (int, error) {
+	if c.failReads.Load() {
+		return 0, errServerGone
+	}
+	return c.StreamConn.Read(b)
+}
+
+func (c *faultyConn) Write(b []byte) (int, error) {
+	if c.failWrites.Load() {
+		return 0, errServerGone
+	}
+	return c.StreamConn.Write(b)
+}
+
+// connectStream connects a stream to a plain WebSocket server that runs server
+// on its side of the stream. It returns the stream and its network connection.
+func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.StreamConn, *faultyConn) {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		svrConn, err := Upgrade(w, r, http.Header{})
+		if err != nil {
+			t.Errorf("Upgrade failed: %v", err)
+			return
+		}
+		defer svrConn.Close()
+		server(svrConn)
+	}))
+	t.Cleanup(ts.Close)
+
+	var netConn *faultyConn
+	endpoint := transport.FuncStreamEndpoint(func(ctx context.Context) (transport.StreamConn, error) {
+		conn, err := (&transport.TCPEndpoint{Address: ts.Listener.Addr().String()}).ConnectStream(ctx)
+		if err != nil {
+			return nil, err
+		}
+		netConn = &faultyConn{StreamConn: conn}
+		return netConn, nil
+	})
+	connect, err := NewStreamEndpoint("ws"+strings.TrimPrefix(ts.URL, "http"), endpoint)
+	require.NoError(t, err)
+	conn, err := connect(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn, netConn
 }

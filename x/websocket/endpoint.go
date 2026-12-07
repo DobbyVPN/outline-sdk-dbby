@@ -105,7 +105,7 @@ func newEndpoint[ConnType net.Conn](urlStr string, se transport.StreamEndpoint, 
 func newGorillaConn(wsConn *websocket.Conn) *gorillaConn {
 	gConn := &gorillaConn{wsConn: wsConn}
 	wsConn.SetCloseHandler(func(code int, text string) error {
-		gConn.readErr = io.EOF
+		gConn.setErr(&gConn.readErr, io.EOF)
 		return nil
 	})
 	return gConn
@@ -118,9 +118,25 @@ type gorillaConn struct {
 	// https://github.com/OutlineFoundation/outline-apps/issues/2573
 	readMu, writeMu sync.Mutex
 
+	// errMu guards writeErr and readErr. Unlike writeMu and readMu, it is never
+	// held during I/O, so CloseWrite and CloseRead can set them while a Write or
+	// Read is blocked.
+	errMu         sync.Mutex
 	writeErr      error
 	readErr       error
 	pendingReader io.Reader
+}
+
+func (c *gorillaConn) getErr(errp *error) error {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return *errp
+}
+
+func (c *gorillaConn) setErr(errp *error, err error) {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	*errp = err
 }
 
 var _ transport.StreamConn = (*gorillaConn)(nil)
@@ -149,13 +165,13 @@ func (c *gorillaConn) Read(buf []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	if c.readErr != nil {
-		return 0, c.readErr
+	if readErr := c.getErr(&c.readErr); readErr != nil {
+		return 0, readErr
 	}
 	if c.pendingReader != nil {
 		n, err := c.pendingReader.Read(buf)
-		if c.readErr != nil {
-			return n, c.readErr
+		if readErr := c.getErr(&c.readErr); readErr != nil {
+			return n, readErr
 		}
 		if !errors.Is(err, io.EOF) {
 			return n, err
@@ -164,8 +180,8 @@ func (c *gorillaConn) Read(buf []byte) (int, error) {
 	}
 
 	msgType, reader, err := c.wsConn.NextReader()
-	if c.readErr != nil {
-		return 0, c.readErr
+	if readErr := c.getErr(&c.readErr); readErr != nil {
+		return 0, readErr
 	}
 	if err != nil {
 		var closeError *websocket.CloseError
@@ -189,10 +205,13 @@ func (c *gorillaConn) Write(buf []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	if writeErr := c.getErr(&c.writeErr); writeErr != nil {
+		return 0, writeErr
+	}
 	err := c.wsConn.WriteMessage(websocket.BinaryMessage, buf)
 	if err != nil {
-		if c.writeErr != nil {
-			return 0, c.writeErr
+		if writeErr := c.getErr(&c.writeErr); writeErr != nil {
+			return 0, writeErr
 		}
 		return 0, err
 	}
@@ -200,8 +219,10 @@ func (c *gorillaConn) Write(buf []byte) (int, error) {
 }
 
 func (c *gorillaConn) CloseRead() error {
-	c.readErr = net.ErrClosed
-	c.wsConn.SetReadDeadline(time.Now())
+	c.setErr(&c.readErr, net.ErrClosed)
+	// Like in CloseWrite, use the network connection's deadline, which is safe
+	// to set while a Read is blocked.
+	c.wsConn.NetConn().SetReadDeadline(time.Now())
 	return nil
 }
 
@@ -209,8 +230,12 @@ func (c *gorillaConn) CloseWrite() error {
 	// Send close message.
 	message := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 	c.wsConn.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second))
-	c.writeErr = net.ErrClosed
-	c.wsConn.SetWriteDeadline(time.Now())
+	c.setErr(&c.writeErr, net.ErrClosed)
+	// Set the deadline on the network connection, not on the websocket.Conn:
+	// websocket.Conn.SetWriteDeadline only stores the deadline for the next frame
+	// and must not be called concurrently with a Write. net.Conn deadlines are
+	// safe for concurrent use and also interrupt a Write that is blocked now.
+	c.wsConn.NetConn().SetWriteDeadline(time.Now())
 	return nil
 }
 
