@@ -4,9 +4,9 @@
   "upstream": "https://github.com/OutlineFoundation/outline-sdk.git",
   "modules": {
     "core": {
-      "upstream_tag": "v0.1.0",
-      "upstream_commit": "7d80dc7257aaff864bc208bbbfba1ba27c4003fd",
-      "release_tag": "v0.1.0-dbby.1"
+      "upstream_tag": "v0.1.1",
+      "upstream_commit": "3cbca126b86c15075270ae21ff8b4217c232dbb6",
+      "release_tag": "v0.1.1-dbby.1"
     },
     "x": {
       "upstream_tag": "x/v0.3.0",
