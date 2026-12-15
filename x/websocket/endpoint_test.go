@@ -17,6 +17,7 @@ package websocket
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -349,6 +350,56 @@ func Test_DeadlinesUnblockNetworkIO(t *testing.T) {
 	}
 }
 
+func Test_ExpiredWriteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := connectStream(t, func(server transport.StreamConn) {
+				io.Copy(io.Discard, server)
+			})
+			_, err := conn.Write([]byte("before deadline"))
+			require.NoError(t, err)
+			require.NoError(t, tc.setDeadline(conn, time.Now().Add(-time.Second)))
+
+			start := time.Now()
+			n, err := conn.Write([]byte("after deadline"))
+			require.Zero(t, n)
+			requireTimeout(t, err)
+			require.Less(t, time.Since(start), 200*time.Millisecond)
+
+			// An expired deadline must not permanently poison Gorilla's writer.
+			require.NoError(t, tc.setDeadline(conn, time.Time{}))
+			n, err = conn.Write([]byte("after reset"))
+			require.NoError(t, err)
+			require.Equal(t, len("after reset"), n)
+		})
+	}
+}
+
+func Test_PreconfiguredWriteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, network := connectToIdlePeer(t)
+			start := time.Now()
+			require.NoError(t, tc.setDeadline(conn, start.Add(150*time.Millisecond)))
+			done := startBlockedWrite(t, conn, network)
+			requireTimeout(t, waitForIO(t, done, time.Second))
+			require.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond)
+		})
+	}
+}
+
 // Exercise the setters across frame boundaries as well as during blocked I/O,
 // so -race catches any access to Gorilla's unsynchronized writeDeadline field.
 func Test_ConcurrentDeadlinesDuringWrites(t *testing.T) {
@@ -408,6 +459,102 @@ func Test_CloseDeadPeerReturnsPromptly(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
+func Test_CloseTLSDeadPeerReturnsPromptly(t *testing.T) {
+	conn, network := connectToIdleWebSocketPeer(t, true)
+	require.IsType(t, (*tls.Conn)(nil), conn.(*gorillaConn).wsConn.NetConn())
+	// Fill the real TCP socket without poisoning Gorilla or TLS's write state.
+	// There is no active writer when Close starts, so TLS will try close_notify.
+	fillSocket(t, network.StreamConn)
+
+	closeDone := make(chan error, 1)
+	start := time.Now()
+	go func() { closeDone <- conn.Close() }()
+	require.NoError(t, waitForIO(t, closeDone, 200*time.Millisecond))
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	_, err := network.StreamConn.Write([]byte("after close"))
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func Test_DeadlineResetDuringCloseWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, network := connectToIdlePeer(t)
+			fillSocket(t, network.StreamConn)
+			// Pause after Gorilla has installed the control-frame deadline,
+			// before the frame reaches the full socket.
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			network.writeGate = gate
+			closeDone := make(chan error, 1)
+			start := time.Now()
+			go func() { closeDone <- conn.CloseWrite() }()
+			select {
+			case <-network.writeStarted:
+			case <-time.After(time.Second):
+				t.Fatal("CloseWrite did not attempt its control frame")
+			}
+			require.NoError(t, tc.setDeadline(conn, time.Time{}))
+			ctx, cancel := context.WithCancel(context.Background())
+			setterDone := make(chan error, 1)
+			go func() {
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						setterDone <- nil
+						return
+					case <-ticker.C:
+						if err := tc.setDeadline(conn, time.Time{}); err != nil {
+							setterDone <- err
+							return
+						}
+					}
+				}
+			}()
+			t.Cleanup(func() {
+				cancel()
+				require.NoError(t, waitForIO(t, setterDone, time.Second))
+			})
+			release()
+			require.NoError(t, waitForIO(t, closeDone, 1500*time.Millisecond))
+			require.GreaterOrEqual(t, time.Since(start), 750*time.Millisecond,
+				"CloseWrite did not encounter the full socket")
+		})
+	}
+}
+
+func Test_DeadlineResetAfterCloseRead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+	}{
+		{"SetReadDeadline", net.Conn.SetReadDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, network := connectToIdlePeer(t)
+			// Hold a reader that has passed the wrapper's closed-state check.
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			network.readGate = gate
+			readDone := startBlockedRead(t, conn, network)
+			require.NoError(t, conn.CloseRead())
+			require.NoError(t, tc.setDeadline(conn, time.Time{}))
+			release()
+			require.ErrorIs(t, waitForIO(t, readDone, 200*time.Millisecond), net.ErrClosed)
+		})
+	}
+}
+
 func Test_CloseWriteRejectsNewWritesWhileControlFrameIsBlocked(t *testing.T) {
 	conn, network := connectToIdlePeer(t)
 	writeDone := startBlockedWrite(t, conn, network)
@@ -416,7 +563,8 @@ func Test_CloseWriteRejectsNewWritesWhileControlFrameIsBlocked(t *testing.T) {
 
 	gc := conn.(*gorillaConn)
 	require.Eventually(t, func() bool {
-		return errors.Is(gc.getErr(&gc.writeErr), net.ErrClosed)
+		_, err := gc.getWriteDeadline()
+		return errors.Is(err, net.ErrClosed)
 	}, 200*time.Millisecond, time.Millisecond)
 	select {
 	case <-closeDone:
@@ -550,6 +698,7 @@ type faultyConn struct {
 	transport.StreamConn
 	failReads, failWrites     atomic.Bool
 	readStarted, writeStarted chan struct{}
+	readGate, writeGate       <-chan struct{}
 }
 
 func (c *faultyConn) Read(b []byte) (int, error) {
@@ -559,6 +708,9 @@ func (c *faultyConn) Read(b []byte) (int, error) {
 	select {
 	case c.readStarted <- struct{}{}:
 	default:
+	}
+	if c.readGate != nil {
+		<-c.readGate
 	}
 	return c.StreamConn.Read(b)
 }
@@ -571,6 +723,9 @@ func (c *faultyConn) Write(b []byte) (int, error) {
 	case c.writeStarted <- struct{}{}:
 	default:
 	}
+	if c.writeGate != nil {
+		<-c.writeGate
+	}
 	return c.StreamConn.Write(b)
 }
 
@@ -578,7 +733,12 @@ func (c *faultyConn) Write(b []byte) (int, error) {
 // on its side of the stream. It returns the stream and its network connection.
 func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.StreamConn, *faultyConn) {
 	t.Helper()
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return connectWebSocketStream(t, server, false)
+}
+
+func connectWebSocketStream(t *testing.T, server func(transport.StreamConn), useTLS bool) (transport.StreamConn, *faultyConn) {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		svrConn, err := Upgrade(w, r, http.Header{})
 		if err != nil {
 			t.Errorf("Upgrade failed: %v", err)
@@ -587,6 +747,11 @@ func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.S
 		defer svrConn.Close()
 		server(svrConn)
 	}))
+	if useTLS {
+		ts.StartTLS()
+	} else {
+		ts.Start()
+	}
 	t.Cleanup(ts.Close)
 
 	var netConn *faultyConn
@@ -598,11 +763,17 @@ func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.S
 		netConn = &faultyConn{StreamConn: conn, readStarted: make(chan struct{}, 1), writeStarted: make(chan struct{}, 1)}
 		return netConn, nil
 	})
-	connect, err := NewStreamEndpoint("ws"+strings.TrimPrefix(ts.URL, "http"), endpoint)
+	var opts []Option
+	if useTLS {
+		opts = append(opts, WithTLSConfig(ts.Client().Transport.(*http.Transport).TLSClientConfig))
+	}
+	connect, err := NewStreamEndpoint("ws"+strings.TrimPrefix(ts.URL, "http"), endpoint, opts...)
 	require.NoError(t, err)
 	conn, err := connect(context.Background())
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
+	// Also release a failed Close test independently of TLS shutdown.
+	t.Cleanup(func() { netConn.Close() })
 	// Discard the HTTP handshake notifications before tests start stream I/O.
 	<-netConn.readStarted
 	<-netConn.writeStarted
@@ -611,16 +782,47 @@ func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.S
 
 func connectToIdlePeer(t *testing.T) (transport.StreamConn, *faultyConn) {
 	t.Helper()
+	return connectToIdleWebSocketPeer(t, false)
+}
+
+func connectToIdleWebSocketPeer(t *testing.T, useTLS bool) (transport.StreamConn, *faultyConn) {
+	t.Helper()
 	stopServer := make(chan struct{})
 	t.Cleanup(func() { close(stopServer) })
 	serverReady := make(chan error, 1)
-	conn, network := connectStream(t, func(server transport.StreamConn) {
-		serverReady <- server.(*gorillaConn).wsConn.NetConn().(*net.TCPConn).SetReadBuffer(1024)
+	conn, network := connectWebSocketStream(t, func(server transport.StreamConn) {
+		raw := server.(*gorillaConn).wsConn.NetConn()
+		if tlsConn, ok := raw.(*tls.Conn); ok {
+			raw = tlsConn.NetConn()
+		}
+		serverReady <- raw.(*net.TCPConn).SetReadBuffer(1024)
 		<-stopServer
-	})
+	}, useTLS)
 	require.NoError(t, waitForIO(t, serverReady, time.Second))
 	require.NoError(t, network.StreamConn.(*net.TCPConn).SetWriteBuffer(1024))
 	return conn, network
+}
+
+func requireTimeout(t *testing.T, err error) {
+	t.Helper()
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "I/O failed without a timeout: %v", err)
+}
+
+func fillSocket(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(150*time.Millisecond)))
+	buf := make([]byte, 1<<20)
+	n, err := conn.Write(buf)
+	requireTimeout(t, err)
+	require.Less(t, n, len(buf))
+	// Verify even a tiny control frame cannot fit, after delayed ACKs settle.
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+	n, err = conn.Write([]byte{0})
+	requireTimeout(t, err)
+	require.Zero(t, n)
+	require.NoError(t, conn.SetWriteDeadline(time.Time{}))
 }
 
 func startBlockedWrite(t *testing.T, conn net.Conn, network *faultyConn) <-chan error {
