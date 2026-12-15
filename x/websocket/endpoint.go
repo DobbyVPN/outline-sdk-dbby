@@ -150,15 +150,17 @@ func (c *gorillaConn) RemoteAddr() net.Addr {
 }
 
 func (c *gorillaConn) SetDeadline(deadline time.Time) error {
-	return errors.Join(c.wsConn.SetReadDeadline(deadline), c.wsConn.SetWriteDeadline(deadline))
+	return c.wsConn.NetConn().SetDeadline(deadline)
 }
 
 func (c *gorillaConn) SetReadDeadline(deadline time.Time) error {
-	return c.wsConn.SetReadDeadline(deadline)
+	return c.wsConn.NetConn().SetReadDeadline(deadline)
 }
 
 func (c *gorillaConn) SetWriteDeadline(deadline time.Time) error {
-	return c.wsConn.SetWriteDeadline(deadline)
+	// Gorilla's setter only affects the next frame and races with WriteMessage.
+	// A network deadline is safe to set concurrently and interrupts blocked I/O.
+	return c.wsConn.NetConn().SetWriteDeadline(deadline)
 }
 
 func (c *gorillaConn) Read(buf []byte) (int, error) {
@@ -202,6 +204,11 @@ func (c *gorillaConn) Read(buf []byte) (int, error) {
 }
 
 func (c *gorillaConn) Write(buf []byte) (int, error) {
+	// A half-close may be waiting to send its control frame behind a blocked
+	// writer. Reject new writes without waiting for that writer's lock.
+	if writeErr := c.getErr(&c.writeErr); writeErr != nil {
+		return 0, writeErr
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -227,10 +234,10 @@ func (c *gorillaConn) CloseRead() error {
 }
 
 func (c *gorillaConn) CloseWrite() error {
+	c.setErr(&c.writeErr, net.ErrClosed)
 	// Send close message.
 	message := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 	c.wsConn.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second))
-	c.setErr(&c.writeErr, net.ErrClosed)
 	// Set the deadline on the network connection, not on the websocket.Conn:
 	// websocket.Conn.SetWriteDeadline only stores the deadline for the next frame
 	// and must not be called concurrently with a Write. net.Conn deadlines are
@@ -240,8 +247,10 @@ func (c *gorillaConn) CloseWrite() error {
 }
 
 func (c *gorillaConn) Close() error {
-	c.CloseRead()
-	c.CloseWrite()
+	c.setErr(&c.readErr, net.ErrClosed)
+	c.setErr(&c.writeErr, net.ErrClosed)
+	// Full close must not wait for a control frame on an unresponsive peer.
+	c.wsConn.NetConn().SetDeadline(time.Now())
 	return c.wsConn.Close()
 }
 

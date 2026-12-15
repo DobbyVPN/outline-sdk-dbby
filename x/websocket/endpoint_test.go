@@ -31,8 +31,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.getoutline.org/sdk/transport"
 	"github.com/stretchr/testify/require"
+	"golang.getoutline.org/sdk/transport"
 )
 
 func Test_NewStreamEndpoint(t *testing.T) {
@@ -179,8 +179,10 @@ func Test_ConcurrentWritePacket(t *testing.T) {
 	allTrue := slices.Repeat([]bool{true}, numWrites)
 	var reqRecved sync.WaitGroup
 	reqRecved.Add(numWrites)
+	serverDone := make(chan struct{})
 
 	ts, conn := setupAndConnectToTestUDPWebSocketServer(t, func(svrConn transport.StreamConn) {
+		defer close(serverDone)
 		defer svrConn.Close()
 		scan := bufio.NewScanner(svrConn)
 		for scan.Scan() {
@@ -198,7 +200,8 @@ func Test_ConcurrentWritePacket(t *testing.T) {
 	})
 	defer ts.Close()
 
-	// Concurrenly writes "write-xxx\n" messages
+	defer conn.Close()
+	// Concurrently writes "write-xxx\n" messages
 	require.Equal(t, allFalse, recved)
 	for i := range numWrites {
 		go func() {
@@ -207,7 +210,8 @@ func Test_ConcurrentWritePacket(t *testing.T) {
 		}()
 	}
 	reqRecved.Wait()
-	require.NoError(t, conn.Close())
+	require.NoError(t, conn.(transport.StreamConn).CloseWrite())
+	<-serverDone
 	require.Equal(t, allTrue, recved)
 }
 
@@ -309,6 +313,148 @@ func Test_CloseUnblocksBlockedWrite(t *testing.T) {
 	}
 }
 
+// Deadlines must reach the network even after Gorilla has started a frame.
+// Run with -race to also check concurrent access to Gorilla's write state.
+func Test_DeadlinesUnblockNetworkIO(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+		read, write bool
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline, false, true},
+		{"SetReadDeadline", net.Conn.SetReadDeadline, true, false},
+		{"SetDeadline", net.Conn.SetDeadline, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, network := connectToIdlePeer(t)
+			var pending []<-chan error
+			if tc.write {
+				pending = append(pending, startBlockedWrite(t, conn, network))
+			}
+			if tc.read {
+				pending = append(pending, startBlockedRead(t, conn, network))
+			}
+
+			deadline := time.Now().Add(20 * time.Millisecond)
+			for range 100 {
+				require.NoError(t, tc.setDeadline(conn, deadline))
+			}
+			for _, done := range pending {
+				err := waitForIO(t, done, time.Second)
+				var netErr net.Error
+				require.ErrorAs(t, err, &netErr)
+				require.True(t, netErr.Timeout(), "I/O failed without a timeout: %v", err)
+			}
+		})
+	}
+}
+
+// Exercise the setters across frame boundaries as well as during blocked I/O,
+// so -race catches any access to Gorilla's unsynchronized writeDeadline field.
+func Test_ConcurrentDeadlinesDuringWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setDeadline func(net.Conn, time.Time) error
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := connectStream(t, func(server transport.StreamConn) {
+				io.Copy(io.Discard, server)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			setterDone := make(chan error, 1)
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						setterDone <- nil
+						return
+					default:
+						if err := tc.setDeadline(conn, time.Now().Add(time.Minute)); err != nil {
+							setterDone <- err
+							return
+						}
+					}
+				}
+			}()
+			for range 100 {
+				_, err := conn.Write(make([]byte, 8192))
+				require.NoError(t, err)
+			}
+			cancel()
+			require.NoError(t, waitForIO(t, setterDone, time.Second))
+		})
+	}
+}
+
+func Test_CloseDeadPeerReturnsPromptly(t *testing.T) {
+	conn, network := connectToIdlePeer(t)
+	writeDone := startBlockedWrite(t, conn, network)
+	readDone := startBlockedRead(t, conn, network)
+
+	closeDone := make(chan error, 1)
+	start := time.Now()
+	go func() { closeDone <- conn.Close() }()
+	require.NoError(t, waitForIO(t, closeDone, 200*time.Millisecond))
+	require.Less(t, time.Since(start), 200*time.Millisecond)
+	require.ErrorIs(t, waitForIO(t, writeDone, time.Second), net.ErrClosed)
+	require.ErrorIs(t, waitForIO(t, readDone, time.Second), net.ErrClosed)
+	_, err := conn.Write([]byte("after close"))
+	require.ErrorIs(t, err, net.ErrClosed)
+	_, err = conn.Read(make([]byte, 1))
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func Test_CloseWriteRejectsNewWritesWhileControlFrameIsBlocked(t *testing.T) {
+	conn, network := connectToIdlePeer(t)
+	writeDone := startBlockedWrite(t, conn, network)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- conn.CloseWrite() }()
+
+	gc := conn.(*gorillaConn)
+	require.Eventually(t, func() bool {
+		return errors.Is(gc.getErr(&gc.writeErr), net.ErrClosed)
+	}, 200*time.Millisecond, time.Millisecond)
+	select {
+	case <-closeDone:
+		t.Fatal("CloseWrite did not wait for the blocked control frame")
+	default:
+	}
+	newWriteDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("after half-close"))
+		newWriteDone <- err
+	}()
+	require.ErrorIs(t, waitForIO(t, newWriteDone, 200*time.Millisecond), net.ErrClosed)
+	require.NoError(t, waitForIO(t, closeDone, 2*time.Second))
+	require.ErrorIs(t, waitForIO(t, writeDone, time.Second), net.ErrClosed)
+}
+
+func Test_CloseWriteSendsCloseFrameAndKeepsReading(t *testing.T) {
+	serverDone := make(chan error, 1)
+	conn, _ := connectStream(t, func(server transport.StreamConn) {
+		_, err := server.Read(make([]byte, 1))
+		if !errors.Is(err, io.EOF) {
+			serverDone <- fmt.Errorf("expected close frame, got %v", err)
+			return
+		}
+		_, err = server.Write([]byte("last response"))
+		serverDone <- err
+	})
+	require.NoError(t, conn.CloseWrite())
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	response := make([]byte, len("last response"))
+	_, err := io.ReadFull(conn, response)
+	require.NoError(t, err)
+	require.Equal(t, "last response", string(response))
+	require.NoError(t, waitForIO(t, serverDone, time.Second))
+	_, err = conn.Write([]byte("after half-close"))
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
 // Test_ConcurrentReadPacket tests if gorillaConn can concurrently receive packets.
 func Test_ConcurrentReadPacket(t *testing.T) {
 	const numReads = 100
@@ -402,12 +548,17 @@ var errServerGone = errors.New("server is gone")
 // is set, its reads or writes fail at once, as when the server is gone.
 type faultyConn struct {
 	transport.StreamConn
-	failReads, failWrites atomic.Bool
+	failReads, failWrites     atomic.Bool
+	readStarted, writeStarted chan struct{}
 }
 
 func (c *faultyConn) Read(b []byte) (int, error) {
 	if c.failReads.Load() {
 		return 0, errServerGone
+	}
+	select {
+	case c.readStarted <- struct{}{}:
+	default:
 	}
 	return c.StreamConn.Read(b)
 }
@@ -415,6 +566,10 @@ func (c *faultyConn) Read(b []byte) (int, error) {
 func (c *faultyConn) Write(b []byte) (int, error) {
 	if c.failWrites.Load() {
 		return 0, errServerGone
+	}
+	select {
+	case c.writeStarted <- struct{}{}:
+	default:
 	}
 	return c.StreamConn.Write(b)
 }
@@ -440,7 +595,7 @@ func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.S
 		if err != nil {
 			return nil, err
 		}
-		netConn = &faultyConn{StreamConn: conn}
+		netConn = &faultyConn{StreamConn: conn, readStarted: make(chan struct{}, 1), writeStarted: make(chan struct{}, 1)}
 		return netConn, nil
 	})
 	connect, err := NewStreamEndpoint("ws"+strings.TrimPrefix(ts.URL, "http"), endpoint)
@@ -448,5 +603,67 @@ func connectStream(t *testing.T, server func(transport.StreamConn)) (transport.S
 	conn, err := connect(context.Background())
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
+	// Discard the HTTP handshake notifications before tests start stream I/O.
+	<-netConn.readStarted
+	<-netConn.writeStarted
 	return conn, netConn
+}
+
+func connectToIdlePeer(t *testing.T) (transport.StreamConn, *faultyConn) {
+	t.Helper()
+	stopServer := make(chan struct{})
+	t.Cleanup(func() { close(stopServer) })
+	serverReady := make(chan error, 1)
+	conn, network := connectStream(t, func(server transport.StreamConn) {
+		serverReady <- server.(*gorillaConn).wsConn.NetConn().(*net.TCPConn).SetReadBuffer(1024)
+		<-stopServer
+	})
+	require.NoError(t, waitForIO(t, serverReady, time.Second))
+	require.NoError(t, network.StreamConn.(*net.TCPConn).SetWriteBuffer(1024))
+	return conn, network
+}
+
+func startBlockedWrite(t *testing.T, conn net.Conn, network *faultyConn) <-chan error {
+	t.Helper()
+	return startBlockedIO(t, network.writeStarted, func() error {
+		// Exceed the socket buffers while the peer is not reading.
+		_, err := conn.Write(make([]byte, 1<<20))
+		return err
+	})
+}
+
+func startBlockedRead(t *testing.T, conn net.Conn, network *faultyConn) <-chan error {
+	t.Helper()
+	return startBlockedIO(t, network.readStarted, func() error {
+		_, err := conn.Read(make([]byte, 1))
+		return err
+	})
+}
+
+func startBlockedIO(t *testing.T, started <-chan struct{}, operation func() error) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- operation() }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("I/O did not reach the network")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("I/O did not block: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	return done
+}
+
+func waitForIO(t *testing.T, done <-chan error, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		t.Fatalf("I/O is still blocked after %v", timeout)
+		return nil
+	}
 }
