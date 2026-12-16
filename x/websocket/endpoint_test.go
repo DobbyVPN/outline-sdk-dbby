@@ -682,6 +682,7 @@ func Test_DeadlineResetAfterCloseRead(t *testing.T) {
 
 func Test_CloseWriteRejectsNewWritesWhileControlFrameIsBlocked(t *testing.T) {
 	conn, network := connectToIdlePeer(t)
+	fillSocket(t, network.StreamConn)
 	writeDone := startBlockedWrite(t, conn, network)
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- conn.CloseWrite() }()
@@ -942,25 +943,33 @@ func requireTimeout(t *testing.T, err error) {
 
 func fillSocket(t *testing.T, conn net.Conn) {
 	t.Helper()
-	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(150*time.Millisecond)))
 	buf := make([]byte, 1<<20)
-	n, err := conn.Write(buf)
-	requireTimeout(t, err)
-	require.Less(t, n, len(buf))
-	// Verify even a tiny control frame cannot fit, after delayed ACKs settle.
-	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
-	n, err = conn.Write([]byte{0})
-	requireTimeout(t, err)
-	require.Zero(t, n)
-	require.NoError(t, conn.SetWriteDeadline(time.Time{}))
+	for range 64 {
+		require.NoError(t, conn.SetWriteDeadline(time.Now().Add(150*time.Millisecond)))
+		_, err := conn.Write(buf)
+		if err != nil {
+			requireTimeout(t, err)
+			// Verify even a tiny control frame cannot fit, after delayed ACKs settle.
+			require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+			n, err := conn.Write([]byte{0})
+			requireTimeout(t, err)
+			require.Zero(t, n)
+			require.NoError(t, conn.SetWriteDeadline(time.Time{}))
+			return
+		}
+	}
+	t.Fatal("socket buffer did not saturate")
 }
 
 func startBlockedWrite(t *testing.T, conn net.Conn, network *faultyConn) <-chan error {
 	t.Helper()
 	return startBlockedIO(t, network.writeStarted, func() error {
-		// Exceed the socket buffers while the peer is not reading.
-		_, err := conn.Write(make([]byte, 1<<20))
-		return err
+		buf := make([]byte, 1<<20)
+		for {
+			if _, err := conn.Write(buf); err != nil {
+				return err
+			}
+		}
 	})
 }
 
