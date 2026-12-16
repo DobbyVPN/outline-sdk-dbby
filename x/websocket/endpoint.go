@@ -16,6 +16,7 @@
 package websocket
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -39,12 +40,12 @@ import (
 // CloseRead will not close the Websocket connection, while CloseWrite sends a Websocket
 // close but continues reading until a close is received from the server.
 func NewStreamEndpoint(urlStr string, se transport.StreamEndpoint, opts ...Option) (func(context.Context) (transport.StreamConn, error), error) {
-	return newEndpoint(urlStr, se, func(gc *gorillaConn) transport.StreamConn { return gc }, opts...)
+	return newEndpoint(urlStr, se, false, func(gc *gorillaConn) transport.StreamConn { return gc }, opts...)
 }
 
 // NewPacketEndpoint creates a new Websocket Packet Endpoint. Each packet is exchanged as a Websocket message.
 func NewPacketEndpoint(urlStr string, se transport.StreamEndpoint, opts ...Option) (func(context.Context) (net.Conn, error), error) {
-	return newEndpoint(urlStr, se, func(gc *gorillaConn) net.Conn { return gc }, opts...)
+	return newEndpoint(urlStr, se, true, func(gc *gorillaConn) net.Conn { return gc }, opts...)
 }
 
 type options struct {
@@ -70,7 +71,7 @@ func WithHTTPHeaders(headers http.Header) Option {
 	}
 }
 
-func newEndpoint[ConnType net.Conn](urlStr string, se transport.StreamEndpoint, wsToConn func(*gorillaConn) ConnType, opts ...Option) (func(context.Context) (ConnType, error), error) {
+func newEndpoint[ConnType net.Conn](urlStr string, se transport.StreamEndpoint, isPacket bool, wsToConn func(*gorillaConn) ConnType, opts ...Option) (func(context.Context) (ConnType, error), error) {
 	_, err := url.Parse(urlStr)
 	if err != nil {
 		return nil, fmt.Errorf("url is invalid: %w", err)
@@ -84,27 +85,30 @@ func newEndpoint[ConnType net.Conn](urlStr string, se transport.StreamEndpoint, 
 		opt(&resolvedOpts)
 	}
 
-	wsDialer := &websocket.Dialer{
-		TLSClientConfig: resolvedOpts.tlsConfig,
-		NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			if !strings.HasPrefix(network, "tcp") {
-				return nil, fmt.Errorf("websocket dialer does not support network type %v", network)
-			}
-			return se.ConnectStream(ctx)
-		},
-	}
 	return func(ctx context.Context) (ConnType, error) {
 		var zero ConnType
+		gc := &gorillaConn{isPacket: isPacket}
+		wsDialer := &websocket.Dialer{
+			TLSClientConfig: resolvedOpts.tlsConfig,
+			NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if !strings.HasPrefix(network, "tcp") {
+					return nil, fmt.Errorf("websocket dialer does not support network type %v", network)
+				}
+				conn, err := se.ConnectStream(ctx)
+				gc.netConn = conn
+				return writeDeadlineConn{conn, gc}, err
+			},
+		}
 		wsConn, _, err := wsDialer.DialContext(ctx, urlStr, resolvedOpts.headers)
 		if err != nil {
 			return zero, err
 		}
-		return wsToConn(newGorillaConn(wsConn)), nil
+		return wsToConn(gc.init(wsConn)), nil
 	}, nil
 }
 
-func newGorillaConn(wsConn *websocket.Conn) *gorillaConn {
-	gConn := &gorillaConn{wsConn: wsConn}
+func (gConn *gorillaConn) init(wsConn *websocket.Conn) *gorillaConn {
+	gConn.wsConn = wsConn
 	wsConn.SetCloseHandler(func(code int, text string) error {
 		gConn.stateMu.Lock()
 		gConn.readErr = io.EOF
@@ -115,7 +119,9 @@ func newGorillaConn(wsConn *websocket.Conn) *gorillaConn {
 }
 
 type gorillaConn struct {
-	wsConn *websocket.Conn
+	wsConn   *websocket.Conn
+	netConn  net.Conn // bypasses writeDeadlineConn for application deadline updates
+	isPacket bool
 
 	// websocket.Conn is not safe for concurrent use
 	// https://github.com/OutlineFoundation/outline-apps/issues/2573
@@ -128,6 +134,22 @@ type gorillaConn struct {
 	readDeadline, writeDeadline time.Time
 	readClosed, writeClosed     bool
 	readErr                     error
+}
+
+// Gorilla uses zero deadlines for data frames and nonzero ones for control
+// frames. Apply the current application deadline at every data-frame boundary.
+type writeDeadlineConn struct {
+	net.Conn
+	c *gorillaConn
+}
+
+func (w writeDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	w.c.stateMu.Lock()
+	defer w.c.stateMu.Unlock()
+	if !w.c.writeClosed && !deadline.IsZero() {
+		return w.Conn.SetWriteDeadline(deadline)
+	}
+	return w.Conn.SetWriteDeadline(w.c.writeDeadline)
 }
 
 func (c *gorillaConn) readError() error {
@@ -167,11 +189,11 @@ func (c *gorillaConn) SetDeadline(deadline time.Time) error {
 	var readErr, writeErr error
 	if !c.readClosed {
 		c.readDeadline = deadline
-		readErr = c.wsConn.NetConn().SetReadDeadline(deadline)
+		readErr = c.netConn.SetReadDeadline(deadline)
 	}
 	if !c.writeClosed {
 		c.writeDeadline = deadline
-		writeErr = c.wsConn.NetConn().SetWriteDeadline(deadline)
+		writeErr = c.netConn.SetWriteDeadline(deadline)
 	}
 	return errors.Join(readErr, writeErr)
 }
@@ -183,7 +205,7 @@ func (c *gorillaConn) SetReadDeadline(deadline time.Time) error {
 		return nil
 	}
 	c.readDeadline = deadline
-	return c.wsConn.NetConn().SetReadDeadline(deadline)
+	return c.netConn.SetReadDeadline(deadline)
 }
 
 func (c *gorillaConn) SetWriteDeadline(deadline time.Time) error {
@@ -193,9 +215,7 @@ func (c *gorillaConn) SetWriteDeadline(deadline time.Time) error {
 		return nil
 	}
 	c.writeDeadline = deadline
-	// Interrupt an active write without touching Gorilla's unsynchronized field.
-	// Write also installs this deadline in Gorilla before starting a new message.
-	return c.wsConn.NetConn().SetWriteDeadline(deadline)
+	return c.netConn.SetWriteDeadline(deadline)
 }
 
 func (c *gorillaConn) Read(buf []byte) (int, error) {
@@ -216,7 +236,15 @@ func (c *gorillaConn) Read(buf []byte) (int, error) {
 		c.pendingReader = nil
 	}
 
-	msgType, reader, err := c.wsConn.NextReader()
+	var msgType int
+	var reader io.Reader
+	var msg []byte
+	var err error
+	if c.isPacket {
+		msgType, msg, err = c.wsConn.ReadMessage()
+	} else {
+		msgType, reader, err = c.wsConn.NextReader()
+	}
 	if readErr := c.readError(); readErr != nil {
 		return 0, readErr
 	}
@@ -233,6 +261,12 @@ func (c *gorillaConn) Read(buf []byte) (int, error) {
 	if msgType != websocket.BinaryMessage {
 		return 0, errors.New("read message is not binary")
 	}
+	if c.isPacket {
+		if len(msg) > len(buf) {
+			return 0, io.ErrShortBuffer
+		}
+		return copy(buf, msg), nil
+	}
 
 	c.pendingReader = reader
 	return reader.Read(buf)
@@ -247,13 +281,9 @@ func (c *gorillaConn) Write(buf []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	deadline, writeErr := c.getWriteDeadline()
-	if writeErr != nil {
+	if _, writeErr := c.getWriteDeadline(); writeErr != nil {
 		return 0, writeErr
 	}
-	// Gorilla reapplies its own deadline at each frame boundary. Only touch its
-	// field under writeMu; the public setters must remain able to interrupt I/O.
-	c.wsConn.SetWriteDeadline(deadline)
 	err := c.wsConn.WriteMessage(websocket.BinaryMessage, buf)
 	if err != nil {
 		if _, writeErr := c.getWriteDeadline(); writeErr != nil {
@@ -270,7 +300,7 @@ func (c *gorillaConn) CloseRead() error {
 	if !c.readClosed {
 		c.readClosed = true
 		c.readDeadline = time.Now()
-		c.wsConn.NetConn().SetReadDeadline(c.readDeadline)
+		c.netConn.SetReadDeadline(c.readDeadline)
 	}
 	return nil
 }
@@ -284,7 +314,7 @@ func (c *gorillaConn) CloseWrite() error {
 	c.writeClosed = true
 	deadline := time.Now().Add(time.Second)
 	c.writeDeadline = deadline
-	c.wsConn.NetConn().SetWriteDeadline(deadline)
+	c.netConn.SetWriteDeadline(deadline)
 	c.stateMu.Unlock()
 
 	// Bound both the control frame and any active data write. Deadline setters
@@ -293,38 +323,52 @@ func (c *gorillaConn) CloseWrite() error {
 	c.wsConn.WriteControl(websocket.CloseMessage, message, deadline)
 	c.stateMu.Lock()
 	c.writeDeadline = time.Now()
-	c.wsConn.NetConn().SetWriteDeadline(c.writeDeadline)
+	c.netConn.SetWriteDeadline(c.writeDeadline)
 	c.stateMu.Unlock()
 	return nil
 }
 
 func (c *gorillaConn) Close() error {
+	if c.writeMu.TryLock() {
+		deadline := time.Now().Add(50 * time.Millisecond)
+		c.stateMu.Lock()
+		c.writeClosed, c.writeDeadline = true, deadline
+		c.stateMu.Unlock()
+		c.wsConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+		c.writeMu.Unlock()
+	}
 	c.stateMu.Lock()
 	c.readClosed, c.writeClosed = true, true
 	c.readDeadline = time.Now()
 	c.writeDeadline = c.readDeadline
-	// Full close must not wait for a control frame on an unresponsive peer.
-	c.wsConn.NetConn().SetDeadline(c.readDeadline)
+	c.netConn.SetDeadline(c.readDeadline)
 	c.stateMu.Unlock()
 
-	// TLS Close can replace the expired deadline with a five-second timeout for
-	// close_notify. Close the raw transport first, including through wrappers.
-	raw := c.wsConn.NetConn()
-	unwrapped := false
+	// Close the raw transport first so TLS close_notify cannot extend the deadline.
+	raw := c.netConn
 	for {
-		wrapper, ok := raw.(interface{ NetConn() net.Conn })
-		if !ok {
-			break
+		switch wrapper := raw.(type) {
+		case interface{ NetConn() net.Conn }:
+			raw = wrapper.NetConn()
+		case interface{ Unwrap() net.Conn }:
+			raw = wrapper.Unwrap()
+		default:
+			err := raw.Close()
+			c.wsConn.Close() // The transport is already closed; discard that error.
+			return err
 		}
-		raw = wrapper.NetConn()
-		unwrapped = true
 	}
-	if unwrapped {
-		err := raw.Close()
-		c.wsConn.Close() // The transport is already closed; discard that error.
-		return err
-	}
-	return c.wsConn.Close()
+}
+
+type hijackResponseWriter struct {
+	http.ResponseWriter
+	c *gorillaConn
+}
+
+func (w hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	w.c.netConn = conn
+	return writeDeadlineConn{conn, w.c}, rw, err
 }
 
 // Upgrade upgrades an HTTP connection to a WebSocket connection. It returns a
@@ -332,9 +376,10 @@ func (c *gorillaConn) Close() error {
 // the upgrade fails.
 func Upgrade(w http.ResponseWriter, r *http.Request, responseHeader http.Header) (transport.StreamConn, error) {
 	upgrader := websocket.Upgrader{}
-	wsConn, err := upgrader.Upgrade(w, r, responseHeader)
+	gc := &gorillaConn{}
+	wsConn, err := upgrader.Upgrade(hijackResponseWriter{w, gc}, r, responseHeader)
 	if err != nil {
 		return nil, err
 	}
-	return newGorillaConn(wsConn), nil
+	return gc.init(wsConn), nil
 }

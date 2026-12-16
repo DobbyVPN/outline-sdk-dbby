@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"golang.getoutline.org/sdk/transport"
 )
@@ -170,6 +171,32 @@ func Test_NewPacketEndpoint(t *testing.T) {
 	n, err = conn.Read(buf)
 	require.NoError(t, err)
 	require.Equal(t, []byte("Response"), buf[:n])
+}
+
+func Test_PacketReadPreservesMessages(t *testing.T) {
+	packet := []byte(strings.Repeat("packet", 2000))
+	ts, conn := setupAndConnectToTestUDPWebSocketServer(t, func(server transport.StreamConn) {
+		defer server.Close()
+		for range 2 {
+			_, err := server.Write(packet)
+			require.NoError(t, err)
+		}
+		_, err := server.Write([]byte("next"))
+		require.NoError(t, err)
+	})
+	defer ts.Close()
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, len(packet))
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, packet, buf[:n])
+	n, err = conn.Read(buf[:4096])
+	require.ErrorIs(t, err, io.ErrShortBuffer)
+	require.Zero(t, n)
+	n, err = conn.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "next", string(buf[:n]))
 }
 
 // Test_ConcurrentWritePacket tests if gorillaConn can concurrently write packets.
@@ -441,6 +468,102 @@ func Test_ConcurrentDeadlinesDuringWrites(t *testing.T) {
 	}
 }
 
+func Test_WriteDeadlineUpdatesBetweenFrames(t *testing.T) {
+	for _, setter := range []struct {
+		name string
+		set  func(net.Conn, time.Time) error
+	}{
+		{"SetWriteDeadline", net.Conn.SetWriteDeadline},
+		{"SetDeadline", net.Conn.SetDeadline},
+	} {
+		for _, update := range []string{"expire", "extend", "clear"} {
+			t.Run(setter.name+"/"+update, func(t *testing.T) {
+				conn, network := connectStream(t, func(server transport.StreamConn) {
+					io.Copy(io.Discard, server)
+				})
+				initial := time.Now().Add(100 * time.Millisecond)
+				require.NoError(t, setter.set(conn, initial))
+				frameWritten, writeDone := make(chan error, 1), make(chan error, 1)
+				gate := make(chan struct{})
+				release := sync.OnceFunc(func() { close(gate) })
+				t.Cleanup(release)
+				network.afterWrite = sync.OnceFunc(func() { frameWritten <- nil; <-gate })
+				go func() {
+					_, err := conn.Write(make([]byte, 16<<10))
+					writeDone <- err
+				}()
+				require.NoError(t, waitForIO(t, frameWritten, time.Second))
+				var deadline time.Time
+				switch update {
+				case "expire":
+					deadline = time.Now().Add(-time.Second)
+				case "extend":
+					deadline = time.Now().Add(time.Second)
+				}
+				require.NoError(t, setter.set(conn, deadline))
+				if update != "expire" {
+					time.Sleep(time.Until(initial) + time.Millisecond)
+				}
+				release()
+				err := waitForIO(t, writeDone, time.Second)
+				if update == "expire" {
+					requireTimeout(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func Test_PongAndNormalCloseWithExpiredWriteDeadline(t *testing.T) {
+	for _, useTLS := range []bool{false, true} {
+		for _, upgraded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("TLS=%v/Upgrade=%v", useTLS, upgraded), func(t *testing.T) {
+				serverConn := make(chan transport.StreamConn, 1)
+				stopServer := make(chan struct{})
+				t.Cleanup(func() { close(stopServer) })
+				client, _ := connectWebSocketStream(t, func(server transport.StreamConn) {
+					serverConn <- server
+					<-stopServer
+				}, useTLS)
+				var conn, peer = client, <-serverConn
+				if upgraded {
+					conn, peer = peer, conn
+				}
+				require.NoError(t, conn.SetWriteDeadline(time.Now().Add(-time.Second)))
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+				pong, peerDone := make(chan error, 1), make(chan error, 1)
+				peer.(*gorillaConn).wsConn.SetPongHandler(func(data string) error {
+					require.Equal(t, "ping", data)
+					pong <- nil
+					return nil
+				})
+				go func() {
+					ws := peer.(*gorillaConn).wsConn
+					if err := ws.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second)); err != nil {
+						peerDone <- err
+						return
+					}
+					if _, err := peer.Write([]byte("response")); err != nil {
+						peerDone <- err
+						return
+					}
+					_, err := peer.Read(make([]byte, 1))
+					peerDone <- err
+				}()
+				buf := make([]byte, 8)
+				n, err := conn.Read(buf)
+				require.NoError(t, err)
+				require.Equal(t, "response", string(buf[:n]))
+				require.NoError(t, waitForIO(t, pong, time.Second))
+				require.NoError(t, conn.Close())
+				require.ErrorIs(t, waitForIO(t, peerDone, time.Second), io.EOF)
+			})
+		}
+	}
+}
+
 func Test_CloseDeadPeerReturnsPromptly(t *testing.T) {
 	conn, network := connectToIdlePeer(t)
 	writeDone := startBlockedWrite(t, conn, network)
@@ -449,8 +572,8 @@ func Test_CloseDeadPeerReturnsPromptly(t *testing.T) {
 	closeDone := make(chan error, 1)
 	start := time.Now()
 	go func() { closeDone <- conn.Close() }()
-	require.NoError(t, waitForIO(t, closeDone, 200*time.Millisecond))
-	require.Less(t, time.Since(start), 200*time.Millisecond)
+	require.NoError(t, waitForIO(t, closeDone, 150*time.Millisecond))
+	require.Less(t, time.Since(start), 150*time.Millisecond)
 	require.ErrorIs(t, waitForIO(t, writeDone, time.Second), net.ErrClosed)
 	require.ErrorIs(t, waitForIO(t, readDone, time.Second), net.ErrClosed)
 	_, err := conn.Write([]byte("after close"))
@@ -459,20 +582,22 @@ func Test_CloseDeadPeerReturnsPromptly(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
-func Test_CloseTLSDeadPeerReturnsPromptly(t *testing.T) {
-	conn, network := connectToIdleWebSocketPeer(t, true)
-	require.IsType(t, (*tls.Conn)(nil), conn.(*gorillaConn).wsConn.NetConn())
-	// Fill the real TCP socket without poisoning Gorilla or TLS's write state.
-	// There is no active writer when Close starts, so TLS will try close_notify.
-	fillSocket(t, network.StreamConn)
-
-	closeDone := make(chan error, 1)
-	start := time.Now()
-	go func() { closeDone <- conn.Close() }()
-	require.NoError(t, waitForIO(t, closeDone, 200*time.Millisecond))
-	require.Less(t, time.Since(start), 200*time.Millisecond)
-	_, err := network.StreamConn.Write([]byte("after close"))
-	require.ErrorIs(t, err, net.ErrClosed)
+func Test_CloseDeadPeerWithoutWriterReturnsPromptly(t *testing.T) {
+	for _, useTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("TLS=%v", useTLS), func(t *testing.T) {
+			conn, network := connectToIdleWebSocketPeer(t, useTLS)
+			// Fill TCP without poisoning Gorilla or TLS. Close must bound its
+			// control frame and avoid blocking on TLS close_notify.
+			fillSocket(t, network.StreamConn)
+			closeDone := make(chan error, 1)
+			start := time.Now()
+			go func() { closeDone <- conn.Close() }()
+			require.NoError(t, waitForIO(t, closeDone, 150*time.Millisecond))
+			require.Less(t, time.Since(start), 150*time.Millisecond)
+			_, err := network.StreamConn.Write([]byte("after close"))
+			require.ErrorIs(t, err, net.ErrClosed)
+		})
+	}
 }
 
 func Test_DeadlineResetDuringCloseWrite(t *testing.T) {
@@ -699,6 +824,7 @@ type faultyConn struct {
 	failReads, failWrites     atomic.Bool
 	readStarted, writeStarted chan struct{}
 	readGate, writeGate       <-chan struct{}
+	afterWrite                func()
 }
 
 func (c *faultyConn) Read(b []byte) (int, error) {
@@ -726,7 +852,11 @@ func (c *faultyConn) Write(b []byte) (int, error) {
 	if c.writeGate != nil {
 		<-c.writeGate
 	}
-	return c.StreamConn.Write(b)
+	n, err := c.StreamConn.Write(b)
+	if c.afterWrite != nil {
+		c.afterWrite()
+	}
+	return n, err
 }
 
 // connectStream connects a stream to a plain WebSocket server that runs server
@@ -761,7 +891,7 @@ func connectWebSocketStream(t *testing.T, server func(transport.StreamConn), use
 			return nil, err
 		}
 		netConn = &faultyConn{StreamConn: conn, readStarted: make(chan struct{}, 1), writeStarted: make(chan struct{}, 1)}
-		return netConn, nil
+		return transport.WrapConn(netConn, netConn, netConn), nil
 	})
 	var opts []Option
 	if useTLS {
@@ -791,7 +921,7 @@ func connectToIdleWebSocketPeer(t *testing.T, useTLS bool) (transport.StreamConn
 	t.Cleanup(func() { close(stopServer) })
 	serverReady := make(chan error, 1)
 	conn, network := connectWebSocketStream(t, func(server transport.StreamConn) {
-		raw := server.(*gorillaConn).wsConn.NetConn()
+		raw := server.(*gorillaConn).netConn
 		if tlsConn, ok := raw.(*tls.Conn); ok {
 			raw = tlsConn.NetConn()
 		}
