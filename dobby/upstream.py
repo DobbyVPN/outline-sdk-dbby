@@ -20,6 +20,10 @@ def git(*args, data=None, env=None):
     return subprocess.check_output(["git", *args], input=data, text=True, env=env).strip()
 
 
+def go(*args):
+    subprocess.run(["go", "-C", "x", *args], check=True)
+
+
 def api(method, path, body=None, missing=False, repository=None):
     request = urllib.request.Request(
         "https://api.github.com/repos/" + (repository or os.environ["GITHUB_REPOSITORY"]) + path,
@@ -149,11 +153,10 @@ def prepare():
         core = lock["modules"]["core"]
         if not tag_exists(core["release_tag"]):
             raise RuntimeError("Release root before pinning it in x")
-        subprocess.run([
-            "go", "-C", "x", "mod", "edit",
+        go("mod", "edit",
             "-require=golang.getoutline.org/sdk@" + core["upstream_tag"],
-            "-replace=golang.getoutline.org/sdk=github.com/" + lock["repository"] + "@" + core["release_tag"]], check=True)
-        subprocess.run(["go", "-C", "x", "mod", "tidy"], check=True)
+            "-replace=golang.getoutline.org/sdk=github.com/" + lock["repository"] + "@" + core["release_tag"])
+        go("mod", "tidy")
         current["core_release"] = core["release_tag"]
     LOCK.write_text(json.dumps(lock, indent=2) + "\n")
     git("config", "user.name", "github-actions[bot]")
@@ -229,8 +232,7 @@ def verify_x():
     if (replacement.get("Path"), replacement.get("Version")) != (
             "github.com/" + lock["repository"], current["core_release"]):
         raise RuntimeError("x does not resolve its declared released Dobby root")
-    subprocess.run([
-        "go", "-C", "x", "test", "-race", "-count=1", "../dobby/contract/contract_test.go"], check=True)
+    go("test", "-race", "-count=1", "../dobby/contract/contract_test.go")
 
 
 if __name__ == "__main__":

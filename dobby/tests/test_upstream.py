@@ -5,18 +5,46 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 SPEC = importlib.util.spec_from_file_location("upstream", Path(__file__).parents[1] / "upstream.py")
 U = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(U)
-ROOT = Path(__file__).resolve().parents[2]
+
+
+def release_lock():
+    # Keep simulated releases independent of the checkout under validation:
+    # a real root-only candidate intentionally leaves x on the previous root.
+    return {
+        "schema": 1,
+        "repository": "DobbyVPN/outline-sdk-dbby",
+        "upstream": "https://github.com/OutlineFoundation/outline-sdk.git",
+        "modules": {
+            "core": {"upstream_tag": "v0.1.0", "upstream_commit": "1" * 40,
+                     "release_tag": "v0.1.0-dbby.1"},
+            "x": {"upstream_tag": "x/v0.3.0", "upstream_commit": "2" * 40,
+                  "release_tag": "x/v0.3.0-dbby.3", "core_release": "v0.1.0-dbby.1"},
+        },
+    }
+
+
+class LockfileTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(temporary.name)
+        self.lock = release_lock()
+        self.lock_path = Path(temporary.name) / "upstream.json"
+        self.lock_path.write_text(json.dumps(self.lock))
+        self.enterContext(patch.object(U, "LOCK", self.lock_path))
+        # Unit tests must never run Go against or modify the source checkout.
+        self.go = self.enterContext(patch.object(U, "go"))
 
 
 class ReleaseSelectionTests(unittest.TestCase):
     def setUp(self):
-        self.lock = json.loads((ROOT / "dobby/upstream.json").read_text())
-        self.lock["modules"]["x"]["core_release"] = self.lock["modules"]["core"]["release_tag"]
+        self.lock = release_lock()
 
     def test_stable_modules_exclude_prereleases_and_other_module(self):
         tags = ["v0.1.0", "v0.2.0-rc1", "x/v0.3.0", "v0.1.0-dbby.1", "x/v0.4.0-alpha"]
@@ -49,8 +77,9 @@ class ReleaseSelectionTests(unittest.TestCase):
         self.assertIsNone(U.select_update(self.lock, ["v0.1.0", "x/v0.3.0"]))
 
 
-class PublicationTests(unittest.TestCase):
+class PublicationTests(LockfileTests):
     def setUp(self):
+        super().setUp()
         self.env = patch.dict(os.environ, {
             "GITHUB_REPOSITORY": "DobbyVPN/outline-sdk-dbby", "GITHUB_REF": "refs/heads/main",
             "GITHUB_EVENT_NAME": "workflow_dispatch", "CANDIDATE_SHA": "a" * 40,
@@ -58,9 +87,6 @@ class PublicationTests(unittest.TestCase):
             "UPDATE_MODULE": "core", "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "1"})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.cwd = os.getcwd()
-        os.chdir(ROOT)
-        self.addCleanup(os.chdir, self.cwd)
 
     def test_failure_does_not_move_main_or_create_release(self):
         for result in ("failure", "cancelled", "skipped", ""):
@@ -148,37 +174,100 @@ class PublicationTests(unittest.TestCase):
                 U.finish()
 
 
-class PreparationTests(unittest.TestCase):
+class PreparationTests(LockfileTests):
+    def setUp(self):
+        super().setUp()
+        self.head = "a" * 40
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": self.lock["repository"], "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "schedule", "GH_TOKEN": "test-token"}))
+        self.git = self.enterContext(patch.object(U, "git", side_effect=self.fake_git))
+        self.tags = self.enterContext(patch.object(U, "tag_exists", return_value=True))
+        self.api = self.enterContext(patch.object(U, "api", return_value={"id": 1}))
+        self.enterContext(patch.object(U, "published_upstream_tags", return_value=["v0.1.0", "x/v0.3.0"]))
+        self.outputs = self.enterContext(patch.object(U, "outputs"))
+
+    def fake_git(self, *args, **kwargs):
+        if args == ("rev-parse", "HEAD"):
+            return self.head
+        if args[0] == "status":
+            return ""
+        if args == ("remote",):
+            return "origin\nupstream"
+        if args == ("remote", "get-url", "upstream"):
+            return self.lock["upstream"]
+        if args[0] == "fetch":
+            return ""
+        if args[0] == "rev-parse":
+            for data in self.lock["modules"].values():
+                if args[1] == "refs/upstream/tags/" + data["upstream_tag"] + "^{commit}":
+                    return data["upstream_commit"]
+        if args == ("show", "-s", "--format=%ct", "a" * 40):
+            return "1"
+        if args[0] == "commit":
+            self.head = "c" * 40
+            return ""
+        if args[0] in ("config", "add", "push"):
+            return ""
+        self.fail(f"Unexpected Git operation: {args}")
+
     def test_no_update_does_not_change_main_or_publish(self):
-        lock = json.loads((ROOT / "dobby/upstream.json").read_text())
+        U.prepare()
+        self.outputs.assert_called_once_with(mode="none", module="", base="a" * 40, revision="a" * 40)
+        self.assertEqual(self.api.call_args_list[0].args, ("PUT", U.WORKFLOW + "/enable"))
+        self.assertTrue(all(c.args[0] == "GET" for c in self.api.call_args_list[1:]))
+        self.assertEqual(json.loads(self.lock_path.read_text()), self.lock)
+        self.go.assert_not_called()
+        self.assert_no_commit_or_push()
 
-        def git(*args):
-            if args == ("rev-parse", "HEAD"):
-                return "a" * 40
-            if args[0] == "status":
-                return ""
-            if args == ("remote",):
-                return "origin\nupstream"
-            if args == ("remote", "get-url", "upstream"):
-                return lock["upstream"]
-            if args[0] == "fetch":
-                return ""
-            if args[0] == "rev-parse":
-                for data in lock["modules"].values():
-                    if args[1] == "refs/upstream/tags/" + data["upstream_tag"] + "^{commit}":
-                        return data["upstream_commit"]
-            self.fail(f"Unexpected Git operation: {args}")
+    def advance_core(self):
+        self.lock["modules"]["core"].update(upstream_tag="v0.1.1", release_tag="v0.1.1-dbby.1")
+        self.lock_path.write_text(json.dumps(self.lock))
 
-        with tempfile.TemporaryDirectory() as directory:
-            lock_path = Path(directory) / "upstream.json"
-            lock_path.write_text(json.dumps(lock))
-            env = {"GITHUB_REPOSITORY": lock["repository"], "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "schedule"}
-            with patch.dict(os.environ, env), patch.object(U, "LOCK", lock_path), patch.object(U, "git", side_effect=git), patch.object(U, "tag_exists", return_value=True), patch.object(U, "api", return_value={"id": 1}) as api, patch.object(U, "published_upstream_tags", return_value=["v0.1.0", "x/v0.3.0"]), patch.object(U, "outputs") as outputs:
-                U.prepare()
-                outputs.assert_called_once_with(mode="none", module="", base="a" * 40, revision="a" * 40)
-                self.assertEqual(api.call_args_list[0].args, ("PUT", U.WORKFLOW + "/enable"))
-                self.assertTrue(all(call.args[0] == "GET" for call in api.call_args_list[1:]))
-                self.assertEqual(json.loads(lock_path.read_text()), lock)
+    def assert_no_commit_or_push(self):
+        self.assertFalse(any(c.args[0] in ("commit", "push") for c in self.git.call_args_list))
+
+    def test_root_only_candidate_repins_x_without_running_real_go(self):
+        self.advance_core()
+        with patch.object(U, "apply_module_update") as apply:
+            U.prepare()
+        apply.assert_not_called()
+        self.assertEqual(self.go.call_args_list, [
+            call("mod", "edit", "-require=golang.getoutline.org/sdk@v0.1.1",
+                 "-replace=golang.getoutline.org/sdk=github.com/DobbyVPN/outline-sdk-dbby@v0.1.1-dbby.1"),
+            call("mod", "tidy"),
+        ])
+        updated = json.loads(self.lock_path.read_text())["modules"]["x"]
+        self.assertEqual(updated["core_release"], "v0.1.1-dbby.1")
+        self.assertEqual(updated["release_tag"], "x/v0.3.0-dbby.4")
+        self.outputs.assert_called_once_with(mode="update", module="x", base="a" * 40, revision="c" * 40)
+        self.assertTrue(any(c.args[0] == "push" for c in self.git.call_args_list))
+
+    def test_unpublished_root_is_released_before_x_is_repinned(self):
+        self.advance_core()
+        self.tags.side_effect = lambda tag: tag != "v0.1.1-dbby.1"
+        U.prepare()
+        self.outputs.assert_called_once_with(mode="release", module="core", base="a" * 40, revision="a" * 40)
+        self.go.assert_not_called()
+        self.assert_no_commit_or_push()
+
+    def test_failed_tidy_does_not_commit_push_or_change_lock(self):
+        self.advance_core()
+        self.go.side_effect = [None, subprocess.CalledProcessError(1, ["go", "-C", "x", "mod", "tidy"])]
+        with self.assertRaises(subprocess.CalledProcessError):
+            U.prepare()
+        self.assertEqual(json.loads(self.lock_path.read_text()), self.lock)
+        self.outputs.assert_not_called()
+        self.assert_no_commit_or_push()
+
+
+class GoCommandTests(unittest.TestCase):
+    def test_go_runs_in_x_and_propagates_failures(self):
+        failure = subprocess.CalledProcessError(1, ["go", "-C", "x", "mod", "tidy"])
+        with patch.object(U.subprocess, "run", side_effect=failure) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                U.go("mod", "tidy")
+        run.assert_called_once_with(["go", "-C", "x", "mod", "tidy"], check=True)
 
 
 class StableDeltaTests(unittest.TestCase):
