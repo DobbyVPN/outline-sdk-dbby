@@ -949,13 +949,17 @@ func fillSocket(t *testing.T, conn net.Conn) {
 		_, err := conn.Write(buf)
 		if err != nil {
 			requireTimeout(t, err)
-			// Verify even a tiny control frame cannot fit, after delayed ACKs settle.
-			require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
-			n, err := conn.Write([]byte{0})
-			requireTimeout(t, err)
-			require.Zero(t, n)
-			require.NoError(t, conn.SetWriteDeadline(time.Time{}))
-			return
+			// Drain any remaining delayed-ACK headroom until a 1-byte write also times out.
+			for range 64 {
+				require.NoError(t, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+				n, err := conn.Write([]byte{0})
+				if err != nil {
+					requireTimeout(t, err)
+					require.Zero(t, n)
+					require.NoError(t, conn.SetWriteDeadline(time.Time{}))
+					return
+				}
+			}
 		}
 	}
 	t.Fatal("socket buffer did not saturate")
