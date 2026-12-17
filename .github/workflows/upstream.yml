@@ -50,6 +50,7 @@ jobs:
 
   publish:
     needs: [prepare, validation]
+    # Let finish handle runner cancellations without recording a test failure.
     if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.mode != 'none'
     runs-on: ubuntu-latest
     permissions:
@@ -62,7 +63,7 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - name: Accept tested main update and publish immutable module tag
+      - name: Handle validation result and publish only tested updates
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_SHA: ${{ needs.prepare.outputs.revision }}
