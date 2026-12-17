@@ -183,7 +183,12 @@ def finish():
     mode, module = os.environ["UPDATE_MODE"], os.environ["UPDATE_MODULE"]
     if mode not in ("update", "release") or module not in ("core", "x"):
         raise RuntimeError("Invalid publication mode/module")
-    passed = os.environ.get("VALIDATION_RESULT") == "success"
+    result = os.environ.get("VALIDATION_RESULT")
+    if result in ("cancelled", "abandoned"):
+        print(f"SDK validation {result} due to runner capacity/infrastructure; "
+              "no commit status or publication changes; validation will retry on the next run.")
+        return
+    passed = result == "success"
     api("POST", "/statuses/" + sha, {
         "state": "success" if passed else "failure", "context": CONTEXT,
         "description": "SDK tests, patch contract, static and license checks",

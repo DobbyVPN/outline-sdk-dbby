@@ -89,12 +89,27 @@ class PublicationTests(LockfileTests):
         self.addCleanup(self.env.stop)
 
     def test_failure_does_not_move_main_or_create_release(self):
-        for result in ("failure", "cancelled", "skipped", ""):
+        for result in ("failure", "skipped", ""):
             with self.subTest(result=result), patch.dict(os.environ, VALIDATION_RESULT=result), patch.object(U, "api") as api:
                 with self.assertRaisesRegex(RuntimeError, "validation failed"):
                     U.finish()
                 self.assertEqual(api.call_count, 1)
                 self.assertEqual(api.call_args.args[2]["state"], "failure")
+
+    def test_runner_cancellation_retries_without_status_or_publication_changes(self):
+        for result in ("cancelled", "abandoned"):
+            for mode in ("update", "release"):
+                with self.subTest(result=result, mode=mode), patch.dict(
+                        os.environ, VALIDATION_RESULT=result, UPDATE_MODE=mode), patch.object(
+                        U, "api") as api, patch.object(U, "git") as git, patch("builtins.print") as log:
+                    self.assertIsNone(U.finish())
+                    api.assert_not_called()
+                    git.assert_not_called()
+                    self.go.assert_not_called()
+                    message = log.call_args.args[0]
+                    self.assertIn(result, message)
+                    self.assertIn("runner capacity/infrastructure", message)
+                    self.assertIn("will retry on the next run", message)
 
     def test_advancing_main_blocks_untested_merge(self):
         with patch.object(U, "api", side_effect=[{}, {"object": {"sha": "c" * 40}}]) as api:
