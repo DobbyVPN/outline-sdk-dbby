@@ -106,6 +106,26 @@ def tag_exists(tag):
     return api("GET", "/git/ref/tags/" + tag_path(tag), missing=True) is not None
 
 
+def recovery_target(lock, module, base, expected_object=None):
+    """Pin both the immutable ref object and the commit checked by validation."""
+    data = lock["modules"][module]
+    tag = data["release_tag"]
+    ref = "refs/tags/" + tag
+    # Both privileged jobs use full checkouts. Never trust a stale local tag.
+    obj = git("rev-parse", "--verify", ref)
+    if expected_object is not None and obj != expected_object:
+        raise RuntimeError("Release tag changed during validation")
+    commit = git("rev-parse", "--verify", ref + "^{commit}")
+    git("merge-base", "--is-ancestor", commit, base)
+    declared = json.loads(git("show", commit + ":dobby/upstream.json"))
+    if declared["repository"] != lock["repository"] or declared["modules"][module] != data:
+        raise RuntimeError("Tagged commit does not declare the accepted module release")
+    remote = api("GET", "/git/ref/tags/" + tag_path(tag), missing=True)
+    if remote is None or remote["object"]["sha"] != obj:
+        raise RuntimeError("Release tag disappeared or changed; never overwrite it")
+    return commit, obj
+
+
 def apply_module_update(module, old, new):
     # Stable releases of one module may contain unreleased code in the other.
     paths = ["x"] if module == "x" else [
@@ -126,8 +146,12 @@ def prepare():
         raise RuntimeError("Update checkout is dirty")
     for module in ("core", "x"):
         tag = lock["modules"][module].get("release_tag")
-        if tag and (not tag_exists(tag) or api("GET", "/releases/tags/" + tag_path(tag), missing=True) is None):
+        if tag and not tag_exists(tag):
             outputs(mode="release", module=module, base=base, revision=base)
+            return
+        if tag and api("GET", "/releases/tags/" + tag_path(tag), missing=True) is None:
+            commit, obj = recovery_target(lock, module, base)
+            outputs(mode="recover", module=module, base=base, revision=commit, tag_object=obj)
             return
     if "upstream" not in git("remote").splitlines():
         git("remote", "add", "upstream", lock["upstream"])
@@ -181,7 +205,7 @@ def finish():
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise RuntimeError("Invalid candidate/base commit")
     mode, module = os.environ["UPDATE_MODE"], os.environ["UPDATE_MODULE"]
-    if mode not in ("update", "release") or module not in ("core", "x"):
+    if mode not in ("update", "release", "recover") or module not in ("core", "x"):
         raise RuntimeError("Invalid publication mode/module")
     result = os.environ.get("VALIDATION_RESULT")
     if result in ("cancelled", "abandoned"):
@@ -202,21 +226,29 @@ def finish():
         if git("rev-parse", sha + "^") != base:
             raise RuntimeError("Candidate is not based on validated main")
         api("PATCH", "/git/refs/heads/main", {"sha": sha, "force": False})
-    elif mode != "release" or sha != base:
+    elif mode == "release" and sha != base:
         raise RuntimeError("Invalid publication mode")
     git("fetch", "origin", "main")
+    if mode == "recover" and git("rev-parse", "FETCH_HEAD") != base:
+        raise RuntimeError("Main advanced during release recovery")
     git("merge-base", "--is-ancestor", sha, "FETCH_HEAD")
     released_lock = json.loads(git("show", sha + ":dobby/upstream.json"))
     data = released_lock["modules"][module]
     tag = data["release_tag"]
-    existing = api("GET", "/git/ref/tags/" + tag_path(tag), missing=True)
-    if existing is None:
-        api("POST", "/git/refs", {"ref": "refs/tags/" + tag, "sha": sha})
-    elif existing["object"]["sha"] != sha:
-        raise RuntimeError("Release tag points elsewhere; never overwrite it")
-    if api("GET", "/releases/tags/" + tag_path(tag), missing=True) is None:
+    if mode != "recover":
+        existing = api("GET", "/git/ref/tags/" + tag_path(tag), missing=True)
+        if existing is None:
+            api("POST", "/git/refs", {"ref": "refs/tags/" + tag, "sha": sha})
+        elif existing["object"]["sha"] != sha:
+            raise RuntimeError("Release tag points elsewhere; never overwrite it")
+    release = api("GET", "/releases/tags/" + tag_path(tag), missing=True)
+    if mode == "recover":
+        target, _ = recovery_target(lock, module, base, os.environ.get("TAG_OBJECT", ""))
+        if target != sha:
+            raise RuntimeError("Validation did not cover the tagged commit")
+    if release is None:
         api("POST", "/releases", {
-            "tag_name": tag, "name": tag, "draft": False, "prerelease": False,
+            "tag_name": tag, "target_commitish": sha, "name": tag, "draft": False, "prerelease": False,
             "make_latest": "false",
             "body": f"Tested {module} module.\n\nUpstream: {data['upstream_tag']} at {data['upstream_commit']}.\n\nDobby commit: {sha}.\n\nRetains GOST/transport patches. No application deployment."})
     print(f"Published {tag} from tested canonical main commit {sha}")

@@ -40,6 +40,14 @@ passing candidates can fast-forward main, satisfy its required status and gain
 immutable module tags/releases. Main advancing during checks, a moved upstream
 tag, merge conflicts or any failed check stops acceptance/publication.
 
+If a declared tag already exists but its GitHub Release is missing, the
+updater validates the exact tagged commit, including for annotated tags.
+The commit must belong to main and declare the same module release. The
+publisher rechecks main, the original tag object and the tested commit.
+Recovery never pushes a ref. Keep release tags protected against changes
+and deletion because GitHub's release API cannot atomically check a ref
+and create a release in one operation.
+
 Validation and publication are explicit jobs in the same workflow. Root
 publication explicitly dispatches the x stage; it does not depend on a push
 event from `GITHUB_TOKEN`, which GitHub suppresses. No long-lived account token
