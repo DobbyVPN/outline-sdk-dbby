@@ -83,6 +83,41 @@ func TestFormatSVCB(t *testing.T) {
 	}
 }
 
+// TestFormatSVCBParsed covers answers that dnsmessage parses into
+// SVCBResource or HTTPSResource instead of UnknownResource.
+func TestFormatSVCBParsed(t *testing.T) {
+	for _, tc := range []struct{ name, wire, want string }{
+		{"alias", "000003666f6f076578616d706c6503636f6d00", "0 foo.example.com."},
+		{"parameters", serviceData, serviceText},
+	} {
+		for _, qtype := range []dnsmessage.Type{typeHTTPS, typeSVCB} {
+			t.Run(tc.name+"/"+qtype.String(), func(t *testing.T) {
+				msg, err := (&dnsmessage.Message{Answers: []dnsmessage.Resource{bindingAnswer(qtype, decodeHex(t, tc.wire))}}).Pack()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var parsed dnsmessage.Message
+				if err := parsed.Unpack(msg); err != nil {
+					t.Fatal(err)
+				}
+				answer := parsed.Answers[0]
+				switch answer.Body.(type) {
+				case *dnsmessage.SVCBResource, *dnsmessage.HTTPSResource:
+				default:
+					t.Fatalf("unexpected parsed body type %T", answer.Body)
+				}
+				got, err := formatSVCB(answer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.want {
+					t.Fatalf("got %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestFormatSVCBMalformed(t *testing.T) {
 	for _, tc := range []struct{ name, wire string }{
 		{"empty", ""},
@@ -172,4 +207,28 @@ func FuzzFormatSVCB(f *testing.F) {
 			t.Fatalf("RDATA changed: got %x, want %x", got, data)
 		}
 	})
+}
+
+// A typed answer must agree with the record type even when its RDATA
+// could be decoded as either SVCB or HTTPS.
+func TestFormatSVCBRejectsMismatchedType(t *testing.T) {
+	for _, typ := range []dnsmessage.Type{typeSVCB, typeHTTPS} {
+		resource := bindingAnswer(typ, decodeHex(t, "000100"))
+		wire, err := (&dnsmessage.Message{Answers: []dnsmessage.Resource{resource}}).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(wire); err != nil {
+			t.Fatal(err)
+		}
+		answer := msg.Answers[0]
+		answer.Header.Type = typeSVCB
+		if typ == typeSVCB {
+			answer.Header.Type = typeHTTPS
+		}
+		if _, err := formatSVCB(answer); err == nil {
+			t.Errorf("accepted %T with header %v", answer.Body, answer.Header.Type)
+		}
+	}
 }
