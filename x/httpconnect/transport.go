@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// TODO: migrate from the deprecated golang.org/x/net/http2 to net/http
+// (http.Transport.Protocols, http.Server.Protocols) and remove this lint suppression.
+//lint:file-ignore SA1019 golang.org/x/net/http2 is deprecated in favor of net/http; see TODO above.
+
 package httpconnect
 
 import (
@@ -22,10 +26,10 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/transport/tls"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 )
 
