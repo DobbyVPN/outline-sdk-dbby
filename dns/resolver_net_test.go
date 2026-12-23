@@ -19,9 +19,10 @@ package dns
 import (
 	"context"
 	"testing"
+	"time"
 
-	"golang.getoutline.org/sdk/transport"
 	"github.com/stretchr/testify/require"
+	"golang.getoutline.org/sdk/transport"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -36,13 +37,17 @@ func newTestContext(t *testing.T) context.Context {
 }
 
 func TestNewUDPResolver(t *testing.T) {
-	ctx := newTestContext(t)
+	// Bound the public UDP check even when the network silently drops DNS.
+	ctx, cancel := context.WithTimeout(newTestContext(t), 5*time.Second)
+	defer cancel()
 	resolver := NewUDPResolver(&transport.UDPDialer{}, "8.8.8.8")
 	q, err := NewQuestion("getoutline.org.", dnsmessage.TypeAAAA)
 	require.NoError(t, err)
 	resp, err := resolver.Query(ctx, *q)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(resp.Answers), 1)
+	require.NotNil(t, resp)
+	require.GreaterOrEqual(t, len(resp.Answers), 1,
+		"UDP AAAA response: rcode=%v answers=%d truncated=%t", resp.RCode, len(resp.Answers), resp.Truncated)
 }
 
 func TestNewTCPResolver(t *testing.T) {
